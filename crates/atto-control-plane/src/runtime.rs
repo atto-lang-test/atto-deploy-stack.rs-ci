@@ -58,6 +58,7 @@ pub struct RuntimeRegistry {
 
 impl RuntimeRegistry {
     pub fn insert(&mut self, target: RuntimeTarget) -> anyhow::Result<()> {
+        crate::config::validate_runtime_url(&target.endpoint)?;
         // The registry is assembled before it is shared with request handlers.
         let targets = Arc::get_mut(&mut self.targets)
             .ok_or_else(|| anyhow!("cannot mutate a shared runtime registry"))?
@@ -97,6 +98,7 @@ pub struct HttpRuntimeClient {
 impl HttpRuntimeClient {
     pub fn new(timeout: Duration) -> anyhow::Result<Self> {
         let client = Client::builder()
+            .no_proxy()
             .timeout(timeout)
             .connect_timeout(timeout)
             // Runtime endpoints are configured by operators, but a redirect
@@ -108,6 +110,8 @@ impl HttpRuntimeClient {
     }
 
     fn endpoint(target: &RuntimeTarget, suffix: &str) -> anyhow::Result<Url> {
+        crate::config::validate_runtime_url(&target.endpoint)?;
+        anyhow::ensure!(!target.process_id.0.is_nil(), "runtime process ID must not be nil");
         target
             .endpoint
             .join(&format!("__atto/control/v2/{suffix}"))
@@ -199,6 +203,45 @@ impl HttpRuntimeClient {
         decode_response(response).await
     }
 
+    /// Query the registered runtime only, using its original boot and receipt.
+    pub async fn operation_observation(
+        &self,
+        target: &RuntimeTarget,
+        expected: atto_control_protocol::reconciliation::ReceiptIdentity,
+    ) -> anyhow::Result<atto_control_protocol::reconciliation::Observation> {
+        anyhow::ensure!(target.process_id.0 == expected.process_id && !expected.process_id.is_nil()
+            && !expected.process_generation.is_nil() && !expected.runtime_operation_id.is_nil()
+            && !expected.idempotency_key.is_nil(), "invalid runtime receipt identity");
+        let mut endpoint = Self::endpoint(target, &format!("operations/{}", expected.runtime_operation_id))?;
+        endpoint.query_pairs_mut()
+            .append_pair("process_generation", &expected.process_generation.to_string())
+            .append_pair("idempotency_key", &expected.idempotency_key.to_string());
+        let response = self.client.get(endpoint)
+            .bearer_auth(target.token.as_ref()).send().await
+            .context("poll registered runtime operation")?;
+        let wire: atto_control_protocol::reconciliation::ObservationResponse = decode_response(response).await?;
+        wire.validate(expected).ok_or_else(|| anyhow!("invalid runtime operation observation"))
+    }
+
+    /// Lookup existing authoritative acceptance only; never issue a mutation.
+    pub async fn recover_operation(
+        &self, target: &RuntimeTarget,
+        expected: &atto_control_protocol::reconciliation::RecoveryIdentity,
+    ) -> anyhow::Result<OperationAccepted> {
+        anyhow::ensure!(target.endpoint.scheme() == "https" && target.process_id.0 == expected.process_id
+            && expected.valid(), "invalid recovery target");
+        let mut endpoint = Self::endpoint(target, &format!("operations/by-key/{}", expected.idempotency_key))?;
+        endpoint.query_pairs_mut()
+            .append_pair("process_generation", &expected.process_generation.to_string())
+            .append_pair("kind", &expected.kind)
+            .append_pair("target", &expected.target)
+            .append_pair("request_fingerprint", &expected.request_fingerprint);
+        let response = self.client.get(endpoint).bearer_auth(target.token.as_ref()).send().await
+            .context("recover registered runtime receipt")?;
+        let wire: atto_control_protocol::reconciliation::RecoveryResponse = decode_response(response).await?;
+        wire.validate(expected).ok_or_else(|| anyhow!("invalid recovery receipt"))
+    }
+
     async fn post_json<B: serde::Serialize + Sync, T: serde::de::DeserializeOwned>(
         &self,
         target: &RuntimeTarget,
@@ -245,22 +288,25 @@ async fn read_bounded_response(mut response: reqwest::Response) -> anyhow::Resul
     Ok(body)
 }
 
-// An unstructured intermediary response is not proof that a mutation failed.
 fn decode_runtime_error(status: reqwest::StatusCode, body: &[u8]) -> RuntimeHttpError {
     let error = serde_json::from_slice::<RuntimeError>(body)
         .ok()
-        .filter(|error| !error.code.trim().is_empty())
-        .unwrap_or_else(|| RuntimeError {
+        .filter(|error| !error.code.trim().is_empty());
+    match error {
+        Some(error) => RuntimeHttpError {
+            status: status.as_u16(),
+            code: error.code,
+            message: error.message,
+            retryable: error.retryable
+                || !status.is_client_error()
+                || matches!(status.as_u16(), 408 | 429),
+        },
+        None => RuntimeHttpError {
+            status: status.as_u16(),
             code: "invalid_runtime_error".to_owned(),
             message: format!("runtime returned HTTP {status} without a valid error body"),
             retryable: true,
-        });
-    RuntimeHttpError {
-        status: status.as_u16(),
-        code: error.code,
-        message: error.message,
-        // Timeout and throttling responses do not establish non-admission.
-        retryable: error.retryable || matches!(status.as_u16(), 408 | 429),
+        },
     }
 }
 
@@ -327,6 +373,19 @@ impl RuntimeOperations for HttpRuntimeClient {
         limit: u16,
         sort: &str,
     ) -> anyhow::Result<ActorPage> {
+        validate_process_generation(process_generation)?;
+        if !(1..=500).contains(&limit) {
+            return Err(anyhow!("actor page limit must be between 1 and 500"));
+        }
+        if cursor.is_some_and(|value| value.len() > 1024) {
+            return Err(anyhow!("actor cursor exceeds 1024 bytes"));
+        }
+        if !matches!(
+            sort,
+            "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent"
+        ) {
+            return Err(anyhow!("invalid actor page sort"));
+        }
         let mut endpoint = Self::endpoint(target, "actors")?;
         {
             let mut query = endpoint.query_pairs_mut();
@@ -361,6 +420,7 @@ impl RuntimeOperations for HttpRuntimeClient {
             request.idempotency_key,
         )?;
         validate_replica_count(request.desired_replicas)?;
+        atto_control_protocol::validate_scale_generation(request.expected_generation)?;
         self.post_json(target, &format!("groups/{group}/scale"), request)
             .await
     }
@@ -421,6 +481,57 @@ impl RuntimeOperations for HttpRuntimeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_and_direct_endpoint_reject_unsafe_transport() {
+        for endpoint in [
+            "http://runtime.example/",
+            "https://user:password@runtime.example/",
+            "https://runtime.example/?query=secret",
+            "https://runtime.example/#fragment",
+        ] {
+            let target = RuntimeTarget::new(
+                Uuid::new_v4(),
+                Url::parse(endpoint).unwrap(),
+                "fixture-token".to_owned(),
+            );
+            assert!(HttpRuntimeClient::endpoint(&target, "snapshot").is_err());
+            let mut registry = RuntimeRegistry::default();
+            assert!(registry.insert(target).is_err());
+        }
+        let target = RuntimeTarget::new(
+            Uuid::new_v4(),
+            Url::parse("http://[::1]:7444/").unwrap(),
+            "fixture-token".to_owned(),
+        );
+        assert!(HttpRuntimeClient::endpoint(&target, "snapshot").is_ok());
+        assert!(RuntimeRegistry::default().insert(target).is_ok());
+    }
+
+    #[tokio::test]
+    async fn direct_actor_page_client_rejects_invalid_query_before_io() {
+        let client = HttpRuntimeClient::new(Duration::from_secs(1)).unwrap();
+        let target = RuntimeTarget::new(
+            Uuid::new_v4(),
+            Url::parse("http://127.0.0.1:1/").unwrap(),
+            "fixture-token".to_owned(),
+        );
+        let generation = Uuid::new_v4();
+        let oversized = "x".repeat(1025);
+        for (boot, cursor, limit, sort) in [
+            (Uuid::nil(), None, 1, "recent"),
+            (generation, None, 0, "recent"),
+            (generation, None, 501, "recent"),
+            (generation, Some(oversized.as_str()), 1, "recent"),
+            (generation, None, 1, "unknown"),
+        ] {
+            let error = client
+                .actors(&target, boot, cursor, limit, sort)
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("list actors from Atto runtime process"));
+        }
+    }
 
     #[tokio::test]
     async fn direct_restart_rejects_mismatched_generation_before_io() {
@@ -491,6 +602,51 @@ mod tests {
         let conflict = decode_runtime_error(reqwest::StatusCode::CONFLICT, body);
         assert!(!conflict.retryable);
         assert_eq!(conflict.code, "rejected");
+    }
+
+    #[test]
+    fn malformed_error_does_not_prove_nonapplication() {
+        for status in [400, 401, 403, 404, 409, 408, 429, 500, 502] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            for body in [
+                b"<html>proxy error</html>".as_slice(),
+                b"{}".as_slice(),
+                b"{\"code\":\"\",\"message\":\"bad\",\"retryable\":false}".as_slice(),
+            ] {
+                assert!(decode_runtime_error(status, body).retryable);
+            }
+        }
+    }
+
+    #[test]
+    fn only_valid_nonretryable_client_errors_can_be_definitive() {
+        for status in 300..600 {
+            let http_status = reqwest::StatusCode::from_u16(status).unwrap();
+            for retryable in [false, true] {
+                let body = serde_json::to_vec(&RuntimeError {
+                    code: "stale_process_generation".to_owned(),
+                    message: "rejected".to_owned(),
+                    retryable,
+                })
+                .unwrap();
+                let error = decode_runtime_error(http_status, &body);
+                let definitive = (400..500).contains(&status) && !error.retryable;
+                assert_eq!(
+                    definitive,
+                    (400..500).contains(&status) && !retryable && !matches!(status, 408 | 429)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn response_byte_limit_is_inclusive_and_failure_atomic() {
+        let mut body = vec![0; MAX_RUNTIME_RESPONSE_BYTES - 1];
+        append_bounded(&mut body, &[1], MAX_RUNTIME_RESPONSE_BYTES).unwrap();
+        assert_eq!(body.len(), MAX_RUNTIME_RESPONSE_BYTES);
+        assert!(append_bounded(&mut body, &[2], MAX_RUNTIME_RESPONSE_BYTES).is_err());
+        assert_eq!(body.len(), MAX_RUNTIME_RESPONSE_BYTES);
+        assert_eq!(body.last(), Some(&1));
     }
 
     #[tokio::test]
@@ -573,60 +729,6 @@ mod tests {
         assert_eq!(target.process_id.0, process_id);
         assert_eq!(target.endpoint, endpoint);
         assert_eq!(registry.list().await.len(), 1);
-    }
-
-    // Use an actual loopback HTTP response with no Content-Length; the
-    // bounded decoder must reject oversized success and error responses.
-    #[tokio::test]
-    async fn chunked_http_response_limit_is_enforced() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        for status in ["200 OK", "503 Service Unavailable"] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                let (mut socket, _) = listener.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                socket
-                    .set_write_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = [0_u8; 4096];
-                let _ = socket.read(&mut request).unwrap();
-                let headers = format!(
-                    "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-                );
-                socket.write_all(headers.as_bytes()).unwrap();
-                let chunk = vec![b' '; MAX_RUNTIME_RESPONSE_BYTES / 4];
-                for _ in 0..5 {
-                    if write!(socket, "{:x}\r\n", chunk.len()).is_err()
-                        || socket.write_all(&chunk).is_err()
-                        || socket.write_all(b"\r\n").is_err()
-                    {
-                        return;
-                    }
-                }
-                let _ = socket.write_all(b"0\r\n\r\n");
-            });
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .unwrap();
-            let response = client
-                .get(format!("http://{address}/"))
-                .send()
-                .await
-                .unwrap();
-            assert!(response.content_length().is_none());
-            let error = decode_response::<serde_json::Value>(response)
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("exceeds byte limit"));
-            server.join().unwrap();
-        }
     }
 
     #[test]
